@@ -1,0 +1,62 @@
+# Opens a pull request with each Bedrock release. Runs only in the template itself:
+# a repository created from it can delete this file.
+name: Bedrock release
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency: bedrock-release
+
+jobs:
+  update:
+    if: github.repository == 'wpfortress/bedrock-starter'
+    runs-on: ubuntu-24.04 # its PHP 8.3 is the oldest a Site can run, so the lock suits them all
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Find a release without a pull request
+        id: release
+        run: |
+          version=$(gh api repos/roots/bedrock/releases/latest --jq .tag_name)
+          [[ $version =~ ^v?[0-9]+(\.[0-9]+)+$ ]] || { echo "Unexpected version: $version"; exit 1; }
+          count=$(gh pr list --state all --head "bedrock-$version" --json number --jq length)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "is_new=$([[ $count == 0 ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: Build the project
+        if: steps.release.outputs.is_new == 'true'
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          project=$(mktemp -d)/bedrock
+          composer create-project "roots/bedrock:$VERSION" "$project" --no-install --no-scripts --no-plugins --no-interaction
+          cd "$project"
+          rm -rf .github tests phpunit.xml.dist pint.json
+          jq 'del(.["require-dev"], .scripts, .config["allow-plugins"]["pestphp/pest-plugin"])' composer.json > composer.json.new
+          mv composer.json.new composer.json
+          composer update --no-install --no-scripts --no-plugins --no-interaction
+          composer validate --no-check-publish --no-check-all
+          rsync -a --delete --exclude=/.git --exclude=/.github "$project/" "$GITHUB_WORKSPACE/"
+
+      - name: Open the pull request
+        if: steps.release.outputs.is_new == 'true'
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "bedrock-$VERSION"
+          git add --all
+          git commit -m "chore: update to Bedrock $VERSION"
+          git push --force origin "bedrock-$VERSION"
+          gh pr create --head "bedrock-$VERSION" --title "chore: update to Bedrock $VERSION" \
+            --body "[Bedrock $VERSION](https://github.com/roots/bedrock/releases/tag/$VERSION) as \`composer create-project roots/bedrock\` makes it, with a fresh \`composer.lock\` and without Roots' own tests and linter."
